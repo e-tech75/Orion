@@ -1,0 +1,51 @@
+# Synkroniseres automatisk fra orion-dev (sweep/workflow/sweep.yml). Ikke rediger her.
+name: Sweep
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['sweep/**', '.github/workflows/sweep.yml']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sweep
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Hent forrige snapshot
+        run: |
+          if git fetch -q --depth 1 origin data 2>/dev/null; then
+            git show FETCH_HEAD:snapshot.json > previous.json || echo '{}' > previous.json
+          else
+            echo '{}' > previous.json
+          fi
+
+      - name: Kjør sweep
+        env:
+          FIRMS_MAP_KEY: ${{ secrets.FIRMS_MAP_KEY }}
+          BARENTSWATCH_CLIENT_ID: ${{ secrets.BARENTSWATCH_CLIENT_ID }}
+          BARENTSWATCH_CLIENT_SECRET: ${{ secrets.BARENTSWATCH_CLIENT_SECRET }}
+        run: python3 sweep/sweep.py --out snapshot.json --previous previous.json
+
+      - name: Publiser til data-branchen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir pub && cp snapshot.json pub/
+          cd pub
+          git init -q -b data
+          git add snapshot.json
+          git -c user.name="orion-sweep" -c user.email="orion-sweep@users.noreply.github.com" \
+            commit -q -m "Sweep $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" data
