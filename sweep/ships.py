@@ -26,6 +26,7 @@ import socket
 import sys
 import time
 import traceback
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -116,9 +117,26 @@ def from_barentswatch(cid: str, secret: str) -> list[list]:
     body = urllib.parse.urlencode({
         "client_id": cid, "client_secret": secret, "scope": "ais", "grant_type": "client_credentials",
     }).encode()
-    tok = json.loads(http(TOKEN_URL, body, {"Content-Type": "application/x-www-form-urlencoded"}, 30))
+    try:
+        tok = json.loads(http(TOKEN_URL, body, {"Content-Type": "application/x-www-form-urlencoded"}, 30))
+    except urllib.error.HTTPError as e:
+        # OAuth-feilen («invalid_client», «invalid_scope» …) inneholder ingen hemmeligheter
+        detail = e.read().decode("utf-8", "ignore")[:200]
+        hint = "" if ":" in cid else " (klient-ID skal være på formen e-post:klientnavn)"
+        raise RuntimeError(f"token HTTP {e.code}: {detail}{hint}") from None
     token = tok["access_token"]
-    rows = json.loads(http(LATEST_URL, headers={"Authorization": f"Bearer {token}"}, timeout=90))
+    auth = {"Authorization": f"Bearer {token}"}
+    try:
+        # Full modell gir også lengde og destinasjon; faller tilbake til standard om den avvises
+        rows = json.loads(http(LATEST_URL + "?modelType=Full&modelFormat=Json", headers=auth, timeout=90))
+    except urllib.error.HTTPError as e:
+        log(f"BarentsWatch Full-modell avvist ({e.code}), prøver standard")
+        try:
+            rows = json.loads(http(LATEST_URL, headers=auth, timeout=90))
+        except urllib.error.HTTPError as e2:
+            raise RuntimeError(f"posisjoner HTTP {e2.code}: {e2.read().decode('utf-8', 'ignore')[:200]}") from None
+    if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+        log("BarentsWatch-felter:", ", ".join(sorted(rows[0].keys())))
     if isinstance(rows, dict):  # GeoJSON-variant e.l.
         rows = rows.get("features") or rows.get("data") or []
     out = []
