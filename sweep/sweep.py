@@ -480,7 +480,7 @@ NEWS_FEEDS = [
 
 
 def src_news() -> dict:
-    items, errors = [], []
+    items, errors, seen = [], [], set()
     for name, url, region in NEWS_FEEDS:
         try:
             root = fetch_xml(url)
@@ -492,6 +492,11 @@ def src_news() -> dict:
             link = (it.findtext("link") or "").strip()
             if not title:
                 continue
+            # Samme sak kan stå flere ganger i en strøm og i flere strømmer (NRK/Urix)
+            key = link or title
+            if key in seen:
+                continue
+            seen.add(key)
             items.append({"source": name, "region": region, "title": title, "url": link,
                           "time": iso(parse_time(it.findtext("pubDate")))})
             if sum(1 for x in items if x["source"] == name) >= 12:
