@@ -27,8 +27,11 @@ jobs:
         run: |
           if git fetch -q --depth 1 origin data 2>/dev/null; then
             git show FETCH_HEAD:snapshot.json > previous.json || echo '{}' > previous.json
+            git show FETCH_HEAD:ships.json > previous_ships.json || rm -f previous_ships.json
+            git show FETCH_HEAD:ships_static.json > ships_static.json || echo '{}' > ships_static.json
           else
             echo '{}' > previous.json
+            echo '{}' > ships_static.json
           fi
 
       - name: Kjør sweep
@@ -36,16 +39,21 @@ jobs:
           FIRMS_MAP_KEY: ${{ secrets.FIRMS_MAP_KEY }}
           BARENTSWATCH_CLIENT_ID: ${{ secrets.BARENTSWATCH_CLIENT_ID }}
           BARENTSWATCH_CLIENT_SECRET: ${{ secrets.BARENTSWATCH_CLIENT_SECRET }}
-        run: python3 sweep/sweep.py --out snapshot.json --previous previous.json
+        run: |
+          python3 sweep/sweep.py --out snapshot.json --previous previous.json &
+          pid=$!
+          python3 sweep/ships.py --out ships.json --previous previous_ships.json --static ships_static.json --listen 75 \
+            || echo '{"ships":[],"count":0}' > ships.json
+          wait $pid
 
       - name: Publiser til data-branchen
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir pub && cp snapshot.json pub/
+          mkdir pub && cp snapshot.json ships.json ships_static.json pub/
           cd pub
           git init -q -b data
-          git add snapshot.json
+          git add snapshot.json ships.json ships_static.json
           git -c user.name="orion-sweep" -c user.email="orion-sweep@users.noreply.github.com" \
             commit -q -m "Sweep $(date -u +%Y-%m-%dT%H:%MZ)"
           git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" data
