@@ -87,7 +87,7 @@ def build(key: str) -> dict:
     used = []
     for src, short in SOURCES:
         try:
-            data = fetch_csv(key, src, "world", 1)
+            data = fetch_csv(key, src, "world", 2)  # 1 = bare inneværende UTC-døgn; 2 dekker siste 24 t
         except Exception as e:  # noqa: BLE001
             errors.append(str(e))
             continue
@@ -99,6 +99,9 @@ def build(key: str) -> dict:
             c = {"l": 0, "n": 1, "h": 2}.get((r.get("confidence") or "").strip().lower()[:1], 1)
             if c == 0 and not in_nordic(lat, lon):
                 continue
+            age = age_hours(r.get("acq_date", ""), r.get("acq_time", "0"))
+            if age is not None and age > 24:
+                continue
             # Samme punkt sett av flere satellitter: behold én
             k = (round(lat, 2), round(lon, 2))
             if k in seen:
@@ -106,7 +109,7 @@ def build(key: str) -> dict:
             seen.add(k)
             frp = num(r.get("frp"))
             rows.append([round(lat, 4), round(lon, 4), round(frp, 1) if frp is not None else None, c,
-                         age_hours(r.get("acq_date", ""), r.get("acq_time", "0")),
+                         age,
                          (r.get("daynight") or "").strip()[:1], short])
         log(f"{src}: {len(data)} rader")
     if len(rows) > MAX_FIRES:

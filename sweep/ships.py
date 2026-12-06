@@ -39,7 +39,12 @@ FIELDS = ["mmsi", "lat", "lon", "sog", "cog", "hdg", "type", "name", "dest", "le
 # Område: Nordsjøen, norskekysten, Norskehavet, Barentshavet, Skagerrak/Kattegat
 LAT_MIN, LAT_MAX, LON_MIN, LON_MAX = 51.0, 82.0, -12.0, 45.0
 MAX_AGE_MIN = 120
-MAX_SHIPS = 9000
+MAX_SHIPS = 13000
+
+# Digitraffic (Fintraffic, CC BY 4.0): Østersjøen, Bottenviken og Finskebukta
+DIGITRAFFIC_LOCATIONS = "https://meri.digitraffic.fi/api/ais/v1/locations"
+DIGITRAFFIC_VESSELS = "https://meri.digitraffic.fi/api/ais/v1/vessels"
+BALTIC = (53.0, 67.0, 9.0, 32.0)  # lat min/maks, lon min/maks
 STATIC_KEEP_DAYS = 10
 
 NOW = dt.datetime.now(dt.timezone.utc)
@@ -111,6 +116,56 @@ def pick(row: dict, *keys):
         if k in row and row[k] is not None:
             return row[k]
     return None
+
+
+def _gunzip_json(raw: bytes):
+    import gzip
+    if raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    return json.loads(raw.decode("utf-8"))
+
+
+def from_digitraffic() -> list[list]:
+    """Siste posisjon for fartøy i Østersjøen fra Digitraffic (ingen nøkkel)."""
+    headers = {"Digitraffic-User": "Orion/github.com-e-tech75-orion", "Accept-Encoding": "gzip"}
+    locs = _gunzip_json(http(DIGITRAFFIC_LOCATIONS, headers=headers, timeout=90))
+    meta: dict[int, dict] = {}
+    try:
+        for v in _gunzip_json(http(DIGITRAFFIC_VESSELS, headers=headers, timeout=90)):
+            if isinstance(v, dict) and v.get("mmsi"):
+                meta[int(v["mmsi"])] = v
+    except Exception as e:  # noqa: BLE001
+        log(f"Digitraffic-fartøysdata feilet: {e}")
+    la0, la1, lo0, lo1 = BALTIC
+    out = []
+    now_ms = NOW.timestamp() * 1000
+    for f in locs.get("features", []):
+        p = f.get("properties") or {}
+        c = (f.get("geometry") or {}).get("coordinates") or []
+        if len(c) < 2:
+            continue
+        lon, lat = num(c[0]), num(c[1])
+        mmsi = p.get("mmsi") or f.get("mmsi")
+        if lat is None or lon is None or not mmsi or not (la0 <= lat <= la1 and lo0 <= lon <= lo1):
+            continue
+        ts = num(p.get("timestampExternal"))
+        age = (now_ms - ts) / 60000 if ts else 0
+        if age > MAX_AGE_MIN:
+            continue
+        m = meta.get(int(mmsi), {})
+        a, b = num(m.get("referencePointA")), num(m.get("referencePointB"))
+        length = (a or 0) + (b or 0) if a is not None or b is not None else None
+        sog, cog, hdg = num(p.get("sog")), num(p.get("cog")), num(p.get("heading"))
+        out.append(record(
+            mmsi, lat, lon,
+            None if sog is None or sog >= 102.3 else sog,
+            None if cog is None or cog >= 360 else cog,
+            None if hdg is None or hdg >= 360 else hdg,
+            m.get("shipType"), m.get("name"), m.get("destination"),
+            length if length and length < 500 else None,
+            p.get("navStat"), age,
+        ))
+    return out
 
 
 def from_barentswatch(cid: str, secret: str) -> list[list]:
@@ -420,6 +475,19 @@ def main() -> int:
         except Exception as e:
             traceback.print_exc(file=sys.stderr)
             errors.append(f"Kystverket: {type(e).__name__}: {e}"[:200])
+
+    # Østersjøen fra Digitraffic – fyller inn fartøy BarentsWatch/Kystverket ikke har
+    try:
+        baltic = from_digitraffic()
+        known = {r[0] for r in ships or []}
+        extra = [r for r in baltic if r[0] not in known]
+        log(f"Digitraffic: {len(baltic)} fartøy, {len(extra)} nye")
+        if extra:
+            ships = (ships or []) + extra
+            source = f"{source} + Digitraffic" if source else "Digitraffic AIS"
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        errors.append(f"Digitraffic: {type(e).__name__}: {e}"[:200])
 
     if ships:
         ships = prioritize(ships)

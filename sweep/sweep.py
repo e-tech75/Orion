@@ -476,6 +476,8 @@ NEWS_FEEDS = [
     ("NRK Urix", "https://www.nrk.no/urix/toppsaker.rss", "global"),
     ("E24", "https://e24.no/rss2/", "norge"),
     ("BBC World", "https://feeds.bbci.co.uk/news/world/rss.xml", "global"),
+    ("CNN", "http://rss.cnn.com/rss/edition_world.rss", "global"),
+    ("CNN", "http://rss.cnn.com/rss/edition.rss", "global"),
 ]
 
 
@@ -505,6 +507,17 @@ def src_news() -> dict:
         raise RuntimeError("; ".join(errors) or "ingen nyheter")
     items.sort(key=lambda x: x["time"] or "", reverse=True)
     return {"news": items, "warnings": errors}
+
+
+def balance_news(items: list[dict], total: int = 48) -> list[dict]:
+    """Jevn fordeling: hver kilde får plass (CNN mangler ofte ferske tidsstempler og havnet ellers bakerst)."""
+    by_src: dict[str, list[dict]] = {}
+    for it in items:
+        by_src.setdefault(it["source"], []).append(it)
+    per = max(4, total // max(1, len(by_src)))
+    picked = [it for lst in by_src.values() for it in lst[:per]]
+    picked.sort(key=lambda x: x.get("time") or "", reverse=True)
+    return picked[:total]
 
 
 SOURCES = {
@@ -643,7 +656,7 @@ def main() -> int:
         "markets": keep("markets", "marked") or [],
         "power": keep("power", "strom") or [],
         "space": keep("space", "romvaer"),
-        "news": (keep("news", "nyheter") or [])[:40],
+        "news": balance_news(keep("news", "nyheter") or []),
         "sources": status,
     }
     with open(args.out, "w", encoding="utf-8") as f:
