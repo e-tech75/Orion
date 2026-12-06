@@ -30,6 +30,7 @@ jobs:
             git show FETCH_HEAD:ships.json > previous_ships.json || rm -f previous_ships.json
             git show FETCH_HEAD:ships_static.json > ships_static.json || echo '{}' > ships_static.json
             git show FETCH_HEAD:offshore.json > previous_offshore.json || rm -f previous_offshore.json
+            git show FETCH_HEAD:fires.json > previous_fires.json || rm -f previous_fires.json
           else
             echo '{}' > previous.json
             echo '{}' > ships_static.json
@@ -45,20 +46,24 @@ jobs:
           pid=$!
           python3 sweep/offshore.py --out offshore.json --previous previous_offshore.json &
           pid2=$!
+          python3 sweep/fires.py --out fires.json --previous previous_fires.json &
+          pid3=$!
           python3 sweep/ships.py --out ships.json --previous previous_ships.json --static ships_static.json --listen 75 \
             || echo '{"ships":[],"count":0}' > ships.json
           wait $pid
           wait $pid2 || cp previous_offshore.json offshore.json 2>/dev/null || true
+          wait $pid3 || cp previous_fires.json fires.json 2>/dev/null || true
 
       - name: Publiser til data-branchen
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir pub && cp snapshot.json ships.json ships_static.json pub/ && (cp offshore.json pub/ 2>/dev/null || true)
+          mkdir pub && cp snapshot.json ships.json ships_static.json pub/ && (cp offshore.json pub/ 2>/dev/null || true) && (cp fires.json pub/ 2>/dev/null || true)
           cd pub
           git init -q -b data
           git add snapshot.json ships.json ships_static.json
           git add offshore.json 2>/dev/null || true
+          git add fires.json 2>/dev/null || true
           git -c user.name="orion-sweep" -c user.email="orion-sweep@users.noreply.github.com" \
             commit -q -m "Sweep $(date -u +%Y-%m-%dT%H:%MZ)"
           git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" data
