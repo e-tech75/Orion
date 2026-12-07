@@ -181,29 +181,50 @@ def telecom() -> tuple[dict, dict]:
     return {"type": "FeatureCollection", "features": feats}, {"type": "FeatureCollection", "features": lps}
 
 
-def power_cables() -> dict:
-    s, w, n, e = BOX
-    q = (f'[out:json][timeout:180];'
-         f'(way["power"="cable"]["location"~"^(underwater|submarine|underground;underwater)$"]({s},{w},{n},{e});'
-         f'way["power"="cable"]["submarine"="yes"]({s},{w},{n},{e}););'
-         f'out tags geom;')
+def _overpass(q: str) -> dict:
+    """Kjører én Overpass-spørring mot alle speil, to runder med pause (de svarer med HTML når de er overbelastet)."""
     last = None
-    d = None
-    # Overpass svarer med HTML/feiltekst når den er overbelastet: prøv alle speil, to runder med pause
     for attempt in range(2):
         for url in OVERPASS:
+            raw = b""
             try:
-                raw = get(url, data=urllib.parse.urlencode({"data": q}).encode(), timeout=200, tries=1)
-                d = json.loads(raw)
-                break
+                raw = get(url, data=urllib.parse.urlencode({"data": q}).encode(), timeout=150, tries=1)
+                return json.loads(raw)
             except Exception as ex:  # noqa: BLE001
                 last = ex
-                log(f"Overpass {url}: {str(ex)[:120]}")
-        if d is not None:
-            break
-        time.sleep(30)
-    if d is None:
-        raise RuntimeError(f"Overpass: {last}")
+                snippet = re.sub(r"\s+", " ", raw.decode("utf-8", "replace") if isinstance(raw, bytes) else "")[:160]
+                log(f"Overpass {url}: {str(ex)[:100]} {snippet}")
+        time.sleep(20)
+    raise RuntimeError(f"Overpass: {last}")
+
+
+POWER_MISSING: list[str] = []
+
+
+def power_cables() -> dict:
+    s, w, n, e = BOX
+    # Delt i fire ruter med enkle likhetsfiltre: én stor regex-spørring blir avvist som for tung
+    ms, mw = (s + n) / 2, (w + e) / 2
+    tiles = [(s, w, ms, mw), (s, mw, ms, e), (ms, w, n, mw), (ms, mw, n, e)]
+    elements: dict = {}
+    failed = 0
+    for (a, b, c, d_) in tiles:
+        bb = f"{a},{b},{c},{d_}"
+        q = (f'[out:json][timeout:120];'
+             f'(way["power"="cable"]["location"="underwater"]({bb});'
+             f'way["power"="cable"]["location"="submarine"]({bb});'
+             f'way["power"="cable"]["submarine"="yes"]({bb}););'
+             f'out tags geom;')
+        try:
+            for el in _overpass(q).get("elements", []):
+                elements[el.get("id")] = el
+        except Exception as ex:  # noqa: BLE001
+            failed += 1
+            log(f"Strømkabler, rute {bb}: {ex}")
+    if failed == len(tiles):
+        raise RuntimeError("Overpass svarte ikke for noen ruter")
+    d = {"elements": list(elements.values())}
+    POWER_MISSING[:] = [f"{failed} av {len(tiles)} ruter"] if failed else []
     feats = []
     for el in d.get("elements", []):
         pts = [[g["lon"], g["lat"]] for g in el.get("geometry") or []]
@@ -444,7 +465,14 @@ def build(prev: dict | None) -> dict:
     except Exception as e:  # noqa: BLE001
         errors.append(f"TeleGeography: {e}"[:240])
     try:
-        out["power"] = power_cables()
+        power = power_cables()
+        if POWER_MISSING:
+            # Delvis svar: ny runde om 6 t, og et mer komplett tidligere resultat beholdes
+            errors.append(f"OSM strømkabler: mangler {POWER_MISSING[0]}")
+            if len(power["features"]) >= len(out["power"]["features"]):
+                out["power"] = power
+        else:
+            out["power"] = power
     except Exception as e:  # noqa: BLE001
         errors.append(f"OSM strømkabler: {e}"[:240])
     try:
