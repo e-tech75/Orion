@@ -51,7 +51,8 @@ MAX_EVENTS = 80
 
 # Nivå på sonene: 4 stor krig, 3 krig, 2 konflikt, 1 trefninger
 LEVELS = [("major war", 4), ("minor war", 3), ("conflicts", 2), ("skirmish", 1)]
-ZONE_VER = 2   # økes når tolkningen av Wikipedia endres, så lagrede soner hentes på nytt
+ZONE_VER = 3   # økes når tolkningen av Wikipedia endres, så lagrede soner hentes på nytt
+CRIME = re.compile(r"drug war|cartel|narco|gang war|gang violence|organi[sz]ed crime", re.I)
 LEVEL_TEXT = {4: "Stor krig", 3: "Krig", 2: "Væpnet konflikt", 1: "Trefninger"}
 
 ARMED = {"MIL", "REB", "INS", "SEP", "UAF"}
@@ -281,6 +282,7 @@ def zones(names: Names) -> dict:
                 dead = _number(cells[i_dead[-1]]) if i_dead and len(cells) > i_dead[-1] else None
                 yr = _number(cells[i_start]) if i_start is not None and len(cells) > i_start else None
                 conflicts += 1
+                crime = bool(CRIME.search(name))
                 for n_iso, iso in enumerate(isos):
                     # Hovedlandet får konfliktens nivå; øvrige land etter egne dødstall (smitte, deltakelse)
                     if n_iso == 0:
@@ -290,11 +292,18 @@ def zones(names: Names) -> dict:
                     if iso in indirect and n_iso > 0:
                         own = min(own, 1)
                     z = out.setdefault(iso, {"lvl": 0, "c": []})
+                    # Narkokrig/gjengvold: egen type når det er det som gir landet nivået
+                    if own > z["lvl"]:
+                        z["krim"] = crime
+                    elif own == z["lvl"]:
+                        z["krim"] = z.get("krim", True) and crime
                     z["lvl"] = max(z["lvl"], own)
                     if len(z["c"]) < 6:
                         z["c"].append({"n": name[:80], "lvl": lvl, "yr": yr, "d": dead})
     for z in out.values():
         z["c"].sort(key=lambda c: (-c["lvl"], -(c["d"] or 0)))
+        if z.pop("krim", False):
+            z["t"] = "krim"
     log(f"Konfliktsoner (Wikipedia): {conflicts} konflikter i {len(out)} land")
     return out
 
@@ -473,6 +482,8 @@ def main() -> int:
     zs = {}
     for iso, z in zone_doc.items():
         zs[iso] = {"lvl": z["lvl"], "c": z["c"], "act": by_country.get(iso, 0)}
+        if z.get("t"):
+            zs[iso]["t"] = z["t"]
     snap["conflictZones"] = zs
     delta = snap.get("delta") or {}
     if prev_snap:
@@ -489,7 +500,7 @@ def main() -> int:
     for e in events[:12]:
         log("  ", e["severity"], e["title"], "–", e["summary"][:90])
     for iso, z in sorted(zs.items(), key=lambda x: -x[1]["lvl"])[:25]:
-        log("   sone", iso, LEVEL_TEXT[z["lvl"]], "|", "; ".join(c["n"] for c in z["c"][:2]), "| akt", z["act"])
+        log("   sone", iso, LEVEL_TEXT[z["lvl"]] + (" (narkokrig)" if z.get("t") else ""), "|", "; ".join(c["n"] for c in z["c"][:2]), "| akt", z["act"])
     return 0
 
 
