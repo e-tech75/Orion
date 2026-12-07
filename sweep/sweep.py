@@ -353,7 +353,7 @@ def src_gdacs() -> dict:
         region = region_of(lat, lon)
         if level == 0 and region == "global":
             continue
-        if p.get("eventtype") == "EQ":   # jordskjelv dekkes av USGS/EMSC
+        if p.get("eventtype") in ("EQ", "TC"):   # jordskjelv: USGS/EMSC, sykloner: src_cyclones
             continue
         to_date = parse_time(p.get("todate"))
         if to_date and to_date < NOW - dt.timedelta(days=3):
@@ -368,6 +368,149 @@ def src_gdacs() -> dict:
             time=parse_time(p.get("fromdate")) or NOW, url=report, severity_hint=level,
         ))
     return {"events": events, "warnings": errors}
+
+
+# Saffir–Simpson i km/t (vedvarende vind): (nedre grense, kategori, norsk navn)
+TC_SCALE = [(252, 5, "kategori 5"), (209, 4, "kategori 4"), (178, 3, "kategori 3"), (154, 2, "kategori 2"),
+            (119, 1, "kategori 1"), (63, 0, "tropisk storm"), (0, -1, "tropisk lavtrykk")]
+TC_WORDS = [("super typhoon", "Supertyfon"), ("typhoon", "Tyfon"), ("hurricane", "Orkan"),
+            ("severe tropical cyclone", "Kraftig syklon"), ("cyclone", "Syklon"),
+            ("tropical storm", "Tropisk storm"), ("tropical depression", "Tropisk lavtrykk")]
+
+
+def _tc_track(eventid, episodeid) -> list:
+    """Banepunkter (observert og varslet) fra GDACS, [lat, lon, etikett], eldste først."""
+    url = (f"https://www.gdacs.org/gdacsapi/api/polygons/getgeometry?eventtype=TC"
+           f"&eventid={eventid}&episodeid={episodeid}")
+    try:
+        data = fetch_json(url)
+    except Exception:
+        return []
+    # Banen ligger som linjestykker «Line_Line_<n>» i rekkefølge
+    lines = []
+    for f in data.get("features", []):
+        g = f.get("geometry") or {}
+        cls = str((f.get("properties") or {}).get("Class") or "")
+        m = re.match(r"Line_Line_(\d+)$", cls)
+        if g.get("type") == "LineString" and m:
+            lines.append((int(m.group(1)), g.get("coordinates") or [], f.get("properties") or {}))
+    lines.sort(key=lambda x: x[0])
+    coords = []
+    for _, cs, _p in lines:
+        for c in cs:
+            if not coords or coords[-1][:2] != c[:2]:
+                coords.append(c)
+    if len(coords) > 60:   # tynn ut, behold første og siste
+        step = len(coords) / 59
+        coords = [coords[int(i * step)] for i in range(59)] + [coords[-1]]
+    return [[round(c[1], 2), round(c[0], 2), ""] for c in coords]
+
+
+def src_cyclones() -> dict:
+    """Tropiske sykloner globalt fra GDACS, med vindstyrke, kategori og bane."""
+    data = fetch_json("https://www.gdacs.org/gdacsapi/api/events/geteventlist/EVENTS4APP")
+    events, sample = [], None
+    for f in data.get("features", []):
+        p = f.get("properties", {})
+        if p.get("eventtype") != "TC":
+            continue
+        sample = sample or {k: p.get(k) for k in ("name", "eventname", "severitydata", "alertlevel", "iscurrent")}
+        to_date = parse_time(p.get("todate"))
+        if to_date and to_date < NOW - dt.timedelta(days=2):
+            continue
+        sev = p.get("severitydata") or {}
+        try:
+            wind = float(sev.get("severity") or 0)
+        except (TypeError, ValueError):
+            wind = 0.0
+        if str(sev.get("severityunit", "km/h")).lower().startswith("m/s"):
+            wind *= 3.6
+        cat, cat_name = next((c, n) for lim, c, n in TC_SCALE if wind >= lim)
+        text = str(sev.get("severitytext") or p.get("name") or "")
+        word = next((no for en, no in TC_WORDS if en in text.lower()), None) or \
+            ("Orkan" if cat >= 1 else "Tropisk storm" if cat == 0 else "Tropisk lavtrykk")
+        name = str(p.get("eventname") or p.get("name") or "").split("-")[0].strip().title()
+        level = GDACS_LEVEL.get(str(p.get("alertlevel", "")).lower(), 0)
+        severity = max(level, 3 if cat >= 3 else 2 if cat >= 1 else 1 if cat == 0 else 0)
+        track = _tc_track(p.get("eventid"), p.get("episodeid"))
+        c = centroid(f.get("geometry"))
+        lat, lon = c if c else (None, None)
+        report = (p.get("url") or {}).get("report") if isinstance(p.get("url"), dict) else None
+        country = p.get("country") or ""
+        events.append(event(
+            id=f"tc:{p.get('eventid')}", kind="storm", source="GDACS",
+            title=f"{word} {name}".strip(),
+            summary=" · ".join(x for x in [
+                cat_name.capitalize(),
+                f"{wind:.0f} km/t ({wind / 3.6:.0f} m/s)" if wind else "",
+                f"berører {country}" if country else "over havet",
+            ] if x),
+            level=str(p.get("alertlevel", "")).lower(), lat=lat, lon=lon,
+            time=parse_time(p.get("fromdate")) or NOW, until=iso(to_date) if to_date else None,
+            url=report, severity_hint=severity, points=track or None, magnitude=round(wind),
+        ))
+    warnings = [] if events or sample is None else []
+    if sample:
+        print("GDACS TC-eksempel:", json.dumps(sample, ensure_ascii=False)[:300], file=sys.stderr)
+    return {"events": events, "warnings": warnings}
+
+
+# NWS-varsler som tas med ved alvorlighet «Severe» (alt «Extreme» tas med)
+NWS_SEVERE = {
+    "Tornado Warning": "Tornadovarsel", "Hurricane Warning": "Orkanvarsel", "Typhoon Warning": "Tyfonvarsel",
+    "Tropical Storm Warning": "Varsel om tropisk storm", "Storm Surge Warning": "Stormflo",
+    "Extreme Wind Warning": "Ekstrem vind", "Hurricane Force Wind Warning": "Orkan på havet",
+    "Blizzard Warning": "Snøstorm", "Ice Storm Warning": "Isstorm", "Extreme Cold Warning": "Ekstrem kulde",
+    "Extreme Heat Warning": "Ekstrem hete", "Excessive Heat Warning": "Ekstrem hete",
+    "Flash Flood Emergency": "Flomnødsituasjon", "Tsunami Warning": "Tsunamivarsel",
+    "High Wind Warning": "Sterk vind", "Winter Storm Warning": "Vinterstorm",
+}
+
+
+def src_nws() -> dict:
+    """Ekstremvarsler fra USAs værvarsling (NWS), gruppert per varseltype."""
+    data = json.loads(fetch("https://api.weather.gov/alerts/active?status=actual&severity=Extreme,Severe",
+                            accept="application/geo+json").decode("utf-8"))
+    groups: dict = {}
+    for f in data.get("features", []):
+        p = f.get("properties", {})
+        name = p.get("event") or ""
+        sev = p.get("severity")
+        if sev != "Extreme" and name not in NWS_SEVERE:
+            continue
+        g = groups.setdefault(name, {"areas": [], "points": [], "sev": 0, "onset": None, "ends": None,
+                                     "extreme": False})
+        area = (p.get("areaDesc") or "").split(";")[0].strip()
+        g["areas"].append(area)
+        g["extreme"] |= sev == "Extreme"
+        c = centroid(f.get("geometry"))
+        if c:
+            g["points"].append([round(c[0], 2), round(c[1], 2), area[:40]])
+        on = parse_time(p.get("onset") or p.get("effective"))
+        end = parse_time(p.get("ends") or p.get("expires"))
+        if on and (g["onset"] is None or on < g["onset"]):
+            g["onset"] = on
+        if end and (g["ends"] is None or end > g["ends"]):
+            g["ends"] = end
+    events = []
+    for name, g in groups.items():
+        if not g["points"]:
+            continue   # varsler uten geometri (bare soner) kan ikke plasseres
+        lat = sum(x[0] for x in g["points"]) / len(g["points"])
+        lon = sum(x[1] for x in g["points"]) / len(g["points"])
+        n = len(g["areas"])
+        no = NWS_SEVERE.get(name, name)
+        severity = 3 if name == "Tornado Warning" and g["extreme"] else 2 if g["extreme"] or "Tornado" in name \
+            or "Hurricane" in name or "Typhoon" in name else 1
+        uniq = list(dict.fromkeys(a for a in g["areas"] if a))
+        events.append(event(
+            id=f"nws:{name.lower().replace(' ', '-')}", kind="warning", source="NWS (USA)",
+            title=f"USA: {no}" + (f" ({n} områder)" if n > 1 else ""),
+            summary=", ".join(uniq[:4]) + (f" og {len(uniq) - 4} til" if len(uniq) > 4 else ""),
+            lat=lat, lon=lon, time=g["onset"] or NOW, until=iso(g["ends"]) if g["ends"] else None,
+            url="https://www.weather.gov/", severity_hint=severity, points=g["points"][:40],
+        ))
+    return {"events": events}
 
 
 def src_space_weather() -> dict:
@@ -522,7 +665,7 @@ def balance_news(items: list[dict], total: int = 48) -> list[dict]:
 
 SOURCES = {
     "usgs": src_usgs, "emsc": src_emsc, "met": src_met_alerts, "meteoalarm": src_meteoalarm,
-    "nve_skred": src_nve_avalanche, "gdacs": src_gdacs, "romvaer": src_space_weather,
+    "nve_skred": src_nve_avalanche, "gdacs": src_gdacs, "sykloner": src_cyclones, "nws": src_nws, "romvaer": src_space_weather,
     "marked": src_markets, "strom": src_power, "nyheter": src_news,
 }
 

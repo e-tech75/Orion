@@ -306,6 +306,86 @@ def wind_farms() -> dict:
     return {"type": "FeatureCollection", "features": feats}
 
 
+NUCLEAR_SPARQL = """
+SELECT ?f ?fLabel ?coord ?amt ?unitLabel ?countryLabel ?inc ?end ?statusLabel ?opLabel WHERE {
+  ?class rdfs:label "nuclear power plant"@en .
+  ?f wdt:P31 ?class ; wdt:P625 ?coord .
+  OPTIONAL { ?f p:P2109/psv:P2109 [ wikibase:quantityAmount ?amt ; wikibase:quantityUnit ?unit ] }
+  OPTIONAL { ?f wdt:P17 ?country }
+  OPTIONAL { ?f wdt:P571 ?inc }
+  OPTIONAL { ?f wdt:P576 ?end }
+  OPTIONAL { ?f wdt:P5817 ?status }
+  OPTIONAL { ?f wdt:P137 ?op }
+  SERVICE wikibase:label { bd:serviceParam wikibase:language "nb,en". }
+}
+"""
+
+
+def nuclear_status(status: str, start: int | None, end: int | None) -> str:
+    s = (status or "").lower()
+    if end and end <= NOW.year:
+        return "shutdown"
+    if any(w in s for w in ("decommission", "shut", "closed", "nedlagt", "demolish", "abandon")):
+        return "shutdown"
+    if "construction" in s or "bygg" in s:
+        return "construction"
+    if any(w in s for w in ("planned", "proposed", "planlagt")):
+        return "planned"
+    if "use" in s or "operat" in s or "drift" in s:
+        return "operating"
+    if start:
+        return "operating" if start <= NOW.year else "construction"
+    return ""
+
+
+def nuclear_plants() -> dict:
+    """Kjernekraftverk globalt fra Wikidata (CC0)."""
+    url = WIKIDATA + "?" + urllib.parse.urlencode({"query": NUCLEAR_SPARQL, "format": "json"})
+    d = get_json(url, timeout=120, tries=2)
+    by_id: dict[str, dict] = {}
+    for b in d.get("results", {}).get("bindings", []):
+        def v(k):
+            return (b.get(k) or {}).get("value")
+        m = re.match(r"Point\(([-\d.]+) ([-\d.]+)\)", v("coord") or "")
+        if not m:
+            continue
+        lon, lat = float(m.group(1)), float(m.group(2))
+        fid = (v("f") or "").rsplit("/", 1)[-1]
+        mw = None
+        if v("amt"):
+            try:
+                amt = float(v("amt"))
+                unit = (v("unitLabel") or "").lower()
+                mw = amt * 1000 if "gigawatt" in unit else amt / 1000 if "kilowatt" in unit else \
+                    amt / 1e6 if unit == "watt" else amt
+                mw = round(mw)
+            except ValueError:
+                mw = None
+        start = int(v("inc")[:4]) if v("inc") and v("inc")[:4].isdigit() else None
+        end = int(v("end")[:4]) if v("end") and v("end")[:4].isdigit() else None
+        name = re.sub(r"\s+(nuclear\s+)?power\s+(plant|station)$|\s+kjernekraftverk$|\s+kärnkraftverk$", "",
+                      v("fLabel") or "", flags=re.I)
+        if name.startswith("Q") and name[1:].isdigit():
+            continue
+        cur = by_id.get(fid)
+        if cur:
+            cp = cur["properties"]
+            if mw and (cp["mw"] or 0) < mw:
+                cp["mw"] = mw
+            op = v("opLabel") or ""
+            if op and op not in cp["op"]:
+                cp["op"] = (cp["op"] + ", " + op).strip(", ")[:120]
+            continue
+        by_id[fid] = {"type": "Feature", "geometry": {"type": "Point", "coordinates": [round(lon, 4), round(lat, 4)]},
+                      "properties": {"id": fid, "n": name, "st": nuclear_status(v("statusLabel") or "", start, end),
+                                     "mw": mw, "cc": v("countryLabel") or "", "yr": start, "end": end,
+                                     "op": v("opLabel") or ""}}
+    feats = list(by_id.values())
+    log(f"Kjernekraft (Wikidata): {len(feats)} verk. Status: "
+        f"{ {s: sum(1 for f in feats if f['properties']['st'] == s) for s in ('operating', 'construction', 'planned', 'shutdown', '')} }")
+    return {"type": "FeatureCollection", "features": feats}
+
+
 COAST_URL = "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_10m_coastline.geojson"
 
 
@@ -358,7 +438,7 @@ def empty_fc():
 def build(prev: dict | None) -> dict:
     prev = prev or {}
     errors: list[str] = []
-    out = {k: prev.get(k) or empty_fc() for k in ("cables", "landings", "power", "wind")}
+    out = {k: prev.get(k) or empty_fc() for k in ("cables", "landings", "power", "wind", "nuclear")}
     try:
         out["cables"], out["landings"] = telecom()
     except Exception as e:  # noqa: BLE001
@@ -371,10 +451,14 @@ def build(prev: dict | None) -> dict:
         out["wind"] = wind_farms()
     except Exception as e:  # noqa: BLE001
         errors.append(f"Wikidata havvind: {e}"[:240])
+    try:
+        out["nuclear"] = nuclear_plants()
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"Wikidata kjernekraft: {e}"[:240])
     return {
         "generated": NOW.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "sources": {"cables": "TeleGeography (CC BY-NC-SA 3.0)", "power": "OpenStreetMap (ODbL)",
-                    "wind": "Wikidata (CC0)"},
+                    "wind": "Wikidata (CC0)", "nuclear": "Wikidata (CC0)"},
         "counts": {k: len(out[k]["features"]) for k in out},
         "bytes": {k: len(json.dumps(out[k], separators=(",", ":"))) for k in out},
         **out,
@@ -405,7 +489,8 @@ def main() -> int:
     prev = load(a.previous)
     # Ved feil i forrige runde prøves det igjen etter 6 t, ellers ukentlig
     limit = min(a.max_age_h, 6.0) if prev and prev.get("errors") else a.max_age_h
-    if prev and age_h(prev) < limit:
+    # Nye datasett (f.eks. kjernekraft) i en eldre fil gir ny innhenting med en gang
+    if prev and age_h(prev) < limit and "nuclear" in prev:
         log(f"Infrastrukturdata er {age_h(prev):.0f} t gamle – gjenbrukes")
         result = prev
     else:
