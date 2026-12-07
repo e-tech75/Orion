@@ -34,6 +34,7 @@ jobs:
             git show FETCH_HEAD:satellites.json > previous_satellites.json || rm -f previous_satellites.json
             git show FETCH_HEAD:infra.json > previous_infra.json || rm -f previous_infra.json
             git show FETCH_HEAD:coast.json > previous_coast.json || rm -f previous_coast.json
+            git show FETCH_HEAD:conflict.json > previous_conflict.json || rm -f previous_conflict.json
           else
             echo '{}' > previous.json
             echo '{}' > ships_static.json
@@ -64,12 +65,14 @@ jobs:
           wait $pid5 || cp previous_infra.json infra.json 2>/dev/null || true
           python3 sweep/watch.py --snapshot snapshot.json --ships ships.json --infra infra.json \
             --offshore offshore.json --previous previous.json --coast coast.json || echo "Kabelvakt feilet"
+          python3 sweep/conflict.py --snapshot snapshot.json --out conflict.json --previous previous_conflict.json \
+            --previous-snapshot previous.json || cp previous_conflict.json conflict.json 2>/dev/null || echo "Konflikt feilet"
 
       - name: Publiser til data-branchen
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir pub && cp snapshot.json ships.json ships_static.json pub/ && (cp offshore.json pub/ 2>/dev/null || true) && (cp fires.json pub/ 2>/dev/null || true) && (cp satellites.json pub/ 2>/dev/null || true) && (cp infra.json pub/ 2>/dev/null || true) && (cp coast.json pub/ 2>/dev/null || true)
+          mkdir pub && cp snapshot.json ships.json ships_static.json pub/ && (cp offshore.json pub/ 2>/dev/null || true) && (cp fires.json pub/ 2>/dev/null || true) && (cp satellites.json pub/ 2>/dev/null || true) && (cp infra.json pub/ 2>/dev/null || true) && (cp coast.json pub/ 2>/dev/null || true) && (cp conflict.json pub/ 2>/dev/null || true)
           cd pub
           git init -q -b data
           git add snapshot.json ships.json ships_static.json
@@ -78,6 +81,7 @@ jobs:
           git add satellites.json 2>/dev/null || true
           git add infra.json 2>/dev/null || true
           git add coast.json 2>/dev/null || true
+          git add conflict.json 2>/dev/null || true
           git -c user.name="orion-sweep" -c user.email="orion-sweep@users.noreply.github.com" \
             commit -q -m "Sweep $(date -u +%Y-%m-%dT%H:%MZ)"
           git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" data
