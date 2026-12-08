@@ -22,6 +22,7 @@ import csv
 import datetime as dt
 import io
 import json
+import math
 import os
 import re
 import sys
@@ -51,7 +52,7 @@ MAX_EVENTS = 80
 
 # Nivå på sonene: 4 stor krig, 3 krig, 2 konflikt, 1 trefninger
 LEVELS = [("major war", 4), ("minor war", 3), ("conflicts", 2), ("skirmish", 1)]
-ZONE_VER = 3   # økes når tolkningen av Wikipedia endres, så lagrede soner hentes på nytt
+ZONE_VER = 4   # økes når tolkningen av Wikipedia endres, så lagrede soner hentes på nytt
 CRIME = re.compile(r"drug war|cartel|narco|gang war|gang violence|organi[sz]ed crime", re.I)
 LEVEL_TEXT = {4: "Stor krig", 3: "Krig", 2: "Væpnet konflikt", 1: "Trefninger"}
 
@@ -285,25 +286,26 @@ def zones(names: Names) -> dict:
                 crime = bool(CRIME.search(name))
                 for n_iso, iso in enumerate(isos):
                     # Hovedlandet får konfliktens nivå; øvrige land etter egne dødstall (smitte, deltakelse)
+                    known = deaths.get(iso)
                     if n_iso == 0:
                         own = lvl
+                    elif crime and known is None:
+                        continue    # narkokrig sprer seg ikke til naboland uten egne tall (f.eks. Fransk Guyana → Frankrike)
                     else:
-                        own = min(lvl, _deaths_level(deaths.get(iso)))
+                        own = min(lvl, _deaths_level(known))
                     if iso in indirect and n_iso > 0:
                         own = min(own, 1)
-                    z = out.setdefault(iso, {"lvl": 0, "c": []})
-                    # Narkokrig/gjengvold: egen type når det er det som gir landet nivået
-                    if own > z["lvl"]:
-                        z["krim"] = crime
-                    elif own == z["lvl"]:
-                        z["krim"] = z.get("krim", True) and crime
-                    z["lvl"] = max(z["lvl"], own)
+                    z = out.setdefault(iso, {"lvl": 0, "nk": 0, "c": []})
+                    # Krig og narkokrig er to kategorier med hvert sitt nivå
+                    key = "nk" if crime else "lvl"
+                    z[key] = max(z[key], own)
                     if len(z["c"]) < 6:
-                        z["c"].append({"n": name[:80], "lvl": lvl, "yr": yr, "d": dead})
+                        item = {"n": name[:80], "lvl": lvl, "yr": yr, "d": dead}
+                        if crime:
+                            item["k"] = 1
+                        z["c"].append(item)
     for z in out.values():
-        z["c"].sort(key=lambda c: (-c["lvl"], -(c["d"] or 0)))
-        if z.pop("krim", False):
-            z["t"] = "krim"
+        z["c"].sort(key=lambda c: (c.get("k", 0), -c["lvl"], -(c["d"] or 0)))
     log(f"Konfliktsoner (Wikipedia): {conflicts} konflikter i {len(out)} land")
     return out
 
@@ -427,6 +429,74 @@ def clusters(rows: list[list], names: Names, zone_isos: set[str] | None = None) 
     return events[:MAX_EVENTS], by_country
 
 
+# ---------------------------------------------------------------- ustabilitetsindeks
+
+WAR_PTS = {4: 50, 3: 38, 2: 25, 1: 12}
+NARCO_PTS = {4: 38, 3: 28, 2: 18, 1: 9}
+EVENT_PTS = {3: 8, 2: 3, 1: 1}
+EVENT_KINDS = {"warning", "storm", "quake", "avalanche", "disaster"}
+HIST_DAYS = 30
+
+
+class LandGrid:
+    """Grovt 1°-rutenett land → ISO, for å knytte hendelser til land."""
+
+    def __init__(self):
+        g = load(os.path.join(HERE, "landgrid.json")) or {"rows": []}
+        self.rows = g["rows"]
+
+    def at(self, lat: float | None, lon: float | None) -> str | None:
+        if lat is None or lon is None or not self.rows:
+            return None
+        for dy, dx in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):   # kystnære hendelser til havs
+            y = int((lat + 90) // 1) + dy
+            x = int(((lon + 180) % 360) // 1) - 180 + dx
+            if 0 <= y < len(self.rows):
+                for start, n, iso in self.rows[y]:
+                    if start <= x < start + n:
+                        return iso
+        return None
+
+
+def instability(zones: dict, act: dict, events: list[dict], hist: dict) -> dict:
+    """Orions ustabilitetsindeks 0–100 per land: krig/narkokrig, kamphandlinger, hendelser og sårbarhet."""
+    grid = LandGrid()
+    ev_pts: dict[str, float] = {}
+    for e in events:
+        if e.get("kind") not in EVENT_KINDS:
+            continue
+        iso = grid.at(e.get("lat"), e.get("lon"))
+        if iso:
+            ev_pts[iso] = ev_pts.get(iso, 0) + EVENT_PTS.get(e.get("severity", 1), 1)
+    gdp = {c["iso"]: c.get("g") for c in (load(os.path.join(HERE, "countries.json")) or []) if c.get("iso")}
+    today = NOW.strftime("%Y%m%d")
+    cutoff = (NOW - dt.timedelta(days=HIST_DAYS)).strftime("%Y%m%d")
+    out = {}
+    for iso in gdp:
+        z = zones.get(iso) or {}
+        k = max(WAR_PTS.get(z.get("lvl", 0), 0), NARCO_PTS.get(z.get("nk", 0), 0))
+        a = act.get(iso, 0)
+        fights = 20 * min(1.0, math.log1p(a) / math.log1p(30))
+        if not z.get("lvl") and not z.get("nk"):
+            fights *= 0.25      # uten aktiv konflikt er omtalen mest mediestøy (store medieland som USA)
+        fights = round(fights)
+        h = round(min(15.0, ev_pts.get(iso, 0)))
+        g = gdp.get(iso)
+        if g:
+            v = round(15 * max(0.0, min(1.0, (math.log10(50_000) - math.log10(max(g, 1))) / (math.log10(50_000) - math.log10(500)))))
+        else:
+            v = 7
+        score = min(100, k + fights + h + v)
+        series = [p for p in hist.get(iso, []) if p[0] >= cutoff and p[0] != today] + [[today, score]]
+        hist[iso] = series
+        week = next((p[1] for p in series if p[0] >= (NOW - dt.timedelta(days=7)).strftime("%Y%m%d")), score)
+        out[iso] = {"s": score, "k": k, "a": fights, "h": h, "v": v, "t7": score - week, "h30": [p[1] for p in series]}
+    for iso in list(hist):
+        if iso not in gdp:
+            hist.pop(iso)
+    return out
+
+
 # ---------------------------------------------------------------- hovedprogram
 
 def main() -> int:
@@ -464,11 +534,11 @@ def main() -> int:
     except Exception as e:  # noqa: BLE001
         errors.append(f"GDELT: {e}"[:200])
         log("GDELT feilet:", e)
-    events, by_country = clusters(rows, names, {k for k, v in (zone_doc or {}).items() if v.get("lvl", 0) >= 2})
+    events, by_country = clusters(rows, names, {k for k, v in (zone_doc or {}).items() if max(v.get("lvl", 0), v.get("nk", 0)) >= 2})
 
     with open(a.out, "w", encoding="utf-8") as f:
         json.dump({"generated": core.iso(NOW), "last": last, "zonesTime": zone_time, "zonesVer": ZONE_VER, "zones": zone_doc,
-                   "rows": rows}, f, ensure_ascii=False, separators=(",", ":"))
+                   "rows": rows, "hist": prev.get("hist") or {}}, f, ensure_ascii=False, separators=(",", ":"))
 
     snap = load(a.snapshot)
     if not snap:
@@ -481,10 +551,16 @@ def main() -> int:
     # Sonene: nivå, konflikter og nyhetsvolum siste døgn per land
     zs = {}
     for iso, z in zone_doc.items():
-        zs[iso] = {"lvl": z["lvl"], "c": z["c"], "act": by_country.get(iso, 0)}
-        if z.get("t"):
-            zs[iso]["t"] = z["t"]
+        zs[iso] = {"lvl": z.get("lvl", 0), "c": z["c"], "act": by_country.get(iso, 0)}
+        if z.get("nk"):
+            zs[iso]["nk"] = z["nk"]
     snap["conflictZones"] = zs
+    # Ustabilitetsindeks per land, med døgnhistorikk i conflict.json
+    hist = prev.get("hist") or {}
+    snap["instability"] = instability(zs, by_country, snap.get("events", []), hist)
+    with open(a.out, "w", encoding="utf-8") as f:
+        json.dump({"generated": core.iso(NOW), "last": last, "zonesTime": zone_time, "zonesVer": ZONE_VER, "zones": zone_doc,
+                   "rows": rows, "hist": hist}, f, ensure_ascii=False, separators=(",", ":"))
     delta = snap.get("delta") or {}
     if prev_snap:
         delta.setdefault("new", [])
@@ -499,8 +575,11 @@ def main() -> int:
     log(f"Konflikt: {len(events)} hendelser, {len(zs)} soner, {len(rows)} rader i lager, feil: {errors}")
     for e in events[:12]:
         log("  ", e["severity"], e["title"], "–", e["summary"][:90])
-    for iso, z in sorted(zs.items(), key=lambda x: -x[1]["lvl"])[:25]:
-        log("   sone", iso, LEVEL_TEXT[z["lvl"]] + (" (narkokrig)" if z.get("t") else ""), "|", "; ".join(c["n"] for c in z["c"][:2]), "| akt", z["act"])
+    for iso, z in sorted(zs.items(), key=lambda x: -max(x[1]["lvl"], x[1].get("nk", 0)))[:25]:
+        log("   sone", iso, LEVEL_TEXT.get(z["lvl"], "-"), "| narko", z.get("nk", 0), "|", "; ".join(c["n"] for c in z["c"][:2]), "| akt", z["act"])
+    top = sorted(snap["instability"].items(), key=lambda x: -x[1]["s"])
+    log("Ustabilitet topp:", ", ".join(f"{k} {v['s']}" for k, v in top[:15]))
+    log("Ustabilitet utvalg:", {k: snap["instability"].get(k) for k in ("NO", "SE", "FR", "MX", "US", "UA")})
     return 0
 
 
